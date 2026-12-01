@@ -1,0 +1,188 @@
+name: libarchive PR 3932 exact-head GNU config validation
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - validation/libarchive-3932-gnu-config-20261201
+
+concurrency:
+  group: libarchive-3932-gnu-config-validation
+  cancel-in-progress: true
+
+env:
+  EXPECTED_HEAD: 7c055654f0f7efa512cdaf73cbcfa35f7b1ea615
+  EXPECTED_FETCH_BLOB: cb8194afdef7c79946e57c40641f25b4f3f72e19
+  EXPECTED_MAKERELEASE_BLOB: b72513613bf702a818df8620ea8e03e7f21d44d6
+  EXPECTED_DOCKERFILE_BLOB: 6f3f0a26b71ba80fa1af6766d6d3cd5ef73db795
+  EXPECTED_README_BLOB: 34b7e27465c29b37168e325d9ef221053a5a6bca
+  EXPECTED_REVISION: 428664896cf9e92d264976a960c76660938dffce
+  EXPECTED_GUESS_SHA256: ac18bbd7dc3769e1646af49ebba331a391829f4a73579b735dc8d439bd1c7f07
+  EXPECTED_SUB_SHA256: f9a31e9a3f5b7cbeb8d8c3f2015895a51e7222130114c9c363fcbccd78e4bf6b
+
+jobs:
+  validate-fetch-boundary:
+    name: Exact helper, live pins, and fail-closed staging
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out immutable PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Aqaboos/libarchive
+          ref: 7c055654f0f7efa512cdaf73cbcfa35f7b1ea615
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify exact source and release call order
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$(git hash-object build/fetch-gnu-config.sh)" = "$EXPECTED_FETCH_BLOB"
+          test "$(git hash-object build/makerelease.sh)" = "$EXPECTED_MAKERELEASE_BLOB"
+          test "$(git hash-object build/release/Dockerfile)" = "$EXPECTED_DOCKERFILE_BLOB"
+          test "$(git hash-object build/README.txt)" = "$EXPECTED_README_BLOB"
+          sh -n build/fetch-gnu-config.sh
+
+          grep -F "revision=$EXPECTED_REVISION" build/fetch-gnu-config.sh
+          grep -F "guess_sha256=$EXPECTED_GUESS_SHA256" build/fetch-gnu-config.sh
+          grep -F "sub_sha256=$EXPECTED_SUB_SHA256" build/fetch-gnu-config.sh
+          grep -F -- "--proto '=https' --proto-redir '=https'" build/fetch-gnu-config.sh
+
+          autogen_line="$(grep -n -F '/bin/sh build/autogen.sh' build/makerelease.sh | cut -d: -f1)"
+          fetch_line="$(grep -n -F '/bin/sh build/fetch-gnu-config.sh' build/makerelease.sh | cut -d: -f1)"
+          configure_line="$(grep -n -F './configure' build/makerelease.sh | cut -d: -f1)"
+          test "$autogen_line" -lt "$fetch_line"
+          test "$fetch_line" -lt "$configure_line"
+          if grep -E 'ADD .*config\.(guess|sub)' build/release/Dockerfile; then
+            echo 'Dockerfile still downloads moving GNU config inputs' >&2
+            exit 1
+          fi
+          printf 'PASS exact source, HTTPS controls, and release call order\n'
+
+      - name: Run exact helper against live pinned revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_root="$RUNNER_TEMP/libarchive-3932"
+          live_root="$test_root/live"
+          mkdir -p "$live_root/build/autoconf"
+          cp build/fetch-gnu-config.sh "$live_root/build/"
+          printf 'old config.guess\n' > "$live_root/build/autoconf/config.guess"
+          printf 'old config.sub\n' > "$live_root/build/autoconf/config.sub"
+
+          (cd "$live_root" && /bin/sh build/fetch-gnu-config.sh)
+          (
+            cd "$live_root/build/autoconf"
+            printf '%s  config.guess\n%s  config.sub\n' \
+              "$EXPECTED_GUESS_SHA256" "$EXPECTED_SUB_SHA256" | sha256sum -c -
+          )
+          test -x "$live_root/build/autoconf/config.guess"
+          test -x "$live_root/build/autoconf/config.sub"
+          if find "$live_root/build/autoconf" -mindepth 1 -maxdepth 1 \
+              -type d -name '.gnu-config.*' -print -quit | grep -q .; then
+            echo 'Live success left a staging directory' >&2
+            exit 1
+          fi
+
+          mkdir -p "$test_root/fixtures"
+          cp "$live_root/build/autoconf/config.guess" "$test_root/fixtures/config.guess"
+          cp "$live_root/build/autoconf/config.sub" "$test_root/fixtures/config.sub"
+          printf 'PASS exact live fetch and both pinned digests\n'
+
+      - name: Reject second-file digest and download failures without installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_root="$RUNNER_TEMP/libarchive-3932"
+          mkdir -p "$test_root/bin"
+          cat > "$test_root/bin/curl" <<'SH'
+          #!/bin/sh
+          set -eu
+          output=
+          url=
+          while [ "$#" -gt 0 ]; do
+            case "$1" in
+              -o)
+                output=$2
+                shift 2
+                ;;
+              --proto|--proto-redir|--retry|--retry-max-time|--connect-timeout|--max-time)
+                shift 2
+                ;;
+              -*)
+                shift
+                ;;
+              *)
+                url=$1
+                shift
+                ;;
+            esac
+          done
+          test -n "$output"
+          test -n "$url"
+          name=${url%%\?*}
+          name=${name##*/}
+          case "${CURL_MODE:-}" in
+            second_digest_mismatch)
+              if [ "$name" = config.guess ]; then
+                cp "$FIXTURE_DIR/config.guess" "$output"
+              else
+                printf 'tampered config.sub\n' > "$output"
+              fi
+              ;;
+            second_download_failure)
+              if [ "$name" = config.guess ]; then
+                cp "$FIXTURE_DIR/config.guess" "$output"
+              else
+                exit 22
+              fi
+              ;;
+            timeout)
+              exit 28
+              ;;
+            *)
+              echo "Unexpected CURL_MODE: ${CURL_MODE:-}" >&2
+              exit 2
+              ;;
+          esac
+          SH
+          chmod 755 "$test_root/bin/curl"
+
+          run_rejection_case() {
+            mode=$1
+            case_root="$test_root/case-$mode"
+            mkdir -p "$case_root/build/autoconf"
+            cp build/fetch-gnu-config.sh "$case_root/build/"
+            printf 'original config.guess\n' > "$case_root/build/autoconf/config.guess"
+            printf 'original config.sub\n' > "$case_root/build/autoconf/config.sub"
+            guess_before="$(sha256sum "$case_root/build/autoconf/config.guess" | cut -d' ' -f1)"
+            sub_before="$(sha256sum "$case_root/build/autoconf/config.sub" | cut -d' ' -f1)"
+
+            if (
+              cd "$case_root"
+              PATH="$test_root/bin:$PATH" \
+                FIXTURE_DIR="$test_root/fixtures" CURL_MODE="$mode" \
+                /bin/sh build/fetch-gnu-config.sh
+            ); then
+              echo "Exact helper accepted rejection case: $mode" >&2
+              exit 1
+            fi
+
+            test "$(sha256sum "$case_root/build/autoconf/config.guess" | cut -d' ' -f1)" = "$guess_before"
+            test "$(sha256sum "$case_root/build/autoconf/config.sub" | cut -d' ' -f1)" = "$sub_before"
+            if find "$case_root/build/autoconf" -mindepth 1 -maxdepth 1 \
+                -type d -name '.gnu-config.*' -print -quit | grep -q .; then
+              echo "Failure case left a staging directory: $mode" >&2
+              exit 1
+            fi
+          }
+
+          run_rejection_case second_digest_mismatch
+          run_rejection_case second_download_failure
+          run_rejection_case timeout
+          printf 'PASS three failure modes preserved both installed helpers and cleaned staging\n'
+
