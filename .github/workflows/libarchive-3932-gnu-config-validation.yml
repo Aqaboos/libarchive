@@ -63,18 +63,66 @@ jobs:
           fi
           printf 'PASS exact source, HTTPS controls, and release call order\n'
 
-      - name: Run exact helper against live pinned revision
+      - name: Verify mirrored pinned bytes and exact successful installation
         shell: bash
         run: |
           set -euo pipefail
           test_root="$RUNNER_TEMP/libarchive-3932"
+          mkdir -p "$test_root/fixtures" "$test_root/bin"
+          for name in config.guess config.sub; do
+            curl -fsSL --retry 2 --retry-max-time 60 --connect-timeout 10 --max-time 30 \
+              --proto '=https' --proto-redir '=https' \
+              -o "$test_root/fixtures/$name" \
+              "https://raw.githubusercontent.com/tianon/mirror-gnu-config/$EXPECTED_REVISION/$name"
+          done
+          (
+            cd "$test_root/fixtures"
+            printf '%s  config.guess\n%s  config.sub\n' \
+              "$EXPECTED_GUESS_SHA256" "$EXPECTED_SUB_SHA256" | sha256sum -c -
+          )
+
+          cat > "$test_root/bin/curl" <<'SH'
+          #!/bin/sh
+          set -eu
+          output=
+          url=
+          while [ "$#" -gt 0 ]; do
+            case "$1" in
+              -o)
+                output=$2
+                shift 2
+                ;;
+              --proto|--proto-redir|--retry|--retry-max-time|--connect-timeout|--max-time)
+                shift 2
+                ;;
+              -*)
+                shift
+                ;;
+              *)
+                url=$1
+                shift
+                ;;
+            esac
+          done
+          test -n "$output"
+          test -n "$url"
+          name=${url%%\?*}
+          name=${name##*/}
+          cp "$FIXTURE_DIR/$name" "$output"
+          SH
+          chmod 755 "$test_root/bin/curl"
+
           live_root="$test_root/live"
           mkdir -p "$live_root/build/autoconf"
           cp build/fetch-gnu-config.sh "$live_root/build/"
           printf 'old config.guess\n' > "$live_root/build/autoconf/config.guess"
           printf 'old config.sub\n' > "$live_root/build/autoconf/config.sub"
 
-          (cd "$live_root" && /bin/sh build/fetch-gnu-config.sh)
+          (
+            cd "$live_root"
+            PATH="$test_root/bin:$PATH" FIXTURE_DIR="$test_root/fixtures" \
+              /bin/sh build/fetch-gnu-config.sh
+          )
           (
             cd "$live_root/build/autoconf"
             printf '%s  config.guess\n%s  config.sub\n' \
@@ -88,10 +136,7 @@ jobs:
             exit 1
           fi
 
-          mkdir -p "$test_root/fixtures"
-          cp "$live_root/build/autoconf/config.guess" "$test_root/fixtures/config.guess"
-          cp "$live_root/build/autoconf/config.sub" "$test_root/fixtures/config.sub"
-          printf 'PASS exact live fetch and both pinned digests\n'
+          printf 'PASS independently mirrored bytes, both pins, and exact installation\n'
 
       - name: Reject second-file digest and download failures without installation
         shell: bash
